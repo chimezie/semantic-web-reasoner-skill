@@ -22,12 +22,16 @@ Run the installer from the repository root. It installs the skills for OpenCode,
 | Development (`--link`) | `tools/setup.sh --target opencode --link` |
 | Claude Code agent and command | `tools/setup.sh --target claude --with-agents` |
 | Uninstall | `tools/setup.sh --uninstall --target all` (add `--with-agents` to also remove unchanged generated Claude files) |
+| Check that installed copies match the repository | `tools/setup.sh --status` (exits 1 on any stale, foreign, shadowing or retired copy) |
+| Replace stale or foreign copies | `tools/setup.sh --target all --link --clean-stale` |
 
 Preview any run with `--dry-run`; replace installs this script did not create with `--force`.
 
 **Prerequisites.** Bash, plus [uv](https://docs.astral.sh/uv/) to run the bundled helper scripts. The installer warns if `uv` is missing; without it, install `rdflib` and `fuxi` yourself and run the scripts with `python3`.
 
 **Choosing a target.** OpenCode's docs list `~/.claude/skills` among the directories it reads, so `--target claude` alone may serve both agents. `--target all` installs a separate copy for each, and on OpenCode 2.x its own copy takes precedence over the Claude one, so re-run the installer rather than editing one copy by hand. Restart OpenCode (or start a new Claude Code session) after installing so the skills are rediscovered.
+
+**The repository is the source of truth.** Edit skills only in `skills/`, never in an installed copy. On a development machine, install with `--link` so both agents always load the repository's files; in copy mode, rerun the installer after every change. `--status` compares every installed copy with a fresh build of the repository and also lists copies that can shadow it: the shared `~/.agents/skills` folder (read by OpenCode and managed by the `npx skills` CLI, which symlinks it into `~/.claude/skills`), the legacy `~/.opencode/skills` folder used by earlier versions of this repository, and skills installed under retired names (`semantic-web-reasoner-skill`). `--clean-stale` moves all of these aside (never deleting them) into `${XDG_STATE_HOME:-~/.local/state}/semantic-web-reasoner-skill/backups/<timestamp>/`, and removes their entries from the `npx skills` lock file after backing it up.
 
 **What the installer will not overwrite.** Skill directories carry a marker file and the OpenCode helper scripts and wrappers (copied to `~/.opencode/tools`) are tracked in a manifest in that directory. Anything the script did not install, or that you edited afterwards, is skipped with a warning unless you pass `--force`. The `--uninstall` option only removes what has not been changed. Check that the tools appear after installing.
 

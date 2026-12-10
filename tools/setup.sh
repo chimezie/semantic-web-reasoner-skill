@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 readonly MARKER=".installed-by-semantic-web-reasoner-skill"
+# Names this repository used for skills in the past; any installed copy is stale.
+readonly -a RETIRED_SKILLS=("semantic-web-reasoner-skill")
 
 TARGET="all"
 SCOPE="user"
@@ -17,6 +19,8 @@ LINK_MODE=false
 FORCE=false
 WITH_AGENTS=false
 UNINSTALL=false
+STATUS=false
+CLEAN_STALE=false
 DRY_RUN=false
 VERBOSE=false
 
@@ -24,6 +28,8 @@ declare -a REQUESTED_SKILLS=()
 declare -a DISCOVERED_SKILLS=()
 declare -a SELECTED_SKILLS=()
 declare -a TARGET_ROOTS=()
+declare -a SHADOW_ROOTS=()
+declare -a MOVED_ASIDE=()
 
 OPENCODE_SKILLS_ROOT=""
 CLAUDE_SKILLS_ROOT=""
@@ -31,6 +37,9 @@ CLAUDE_AGENTS_DIR=""
 CLAUDE_COMMANDS_DIR=""
 OPENCODE_TOOLS_DIR="${HOME}/.opencode/tools"
 OPENCODE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+SKILLS_CLI_LOCK=""
+BACKUP_DIR=""
+STATUS_PROBLEMS=0
 
 FAILED=false
 
@@ -54,6 +63,15 @@ Options:
       --opencode-model V Model for the OpenCode medical-concept agent
                          (provider/model); prompts on a terminal
       --claude-model V   Model for the generated Claude agent (e.g. sonnet)
+      --status           Report, for each skill and target, whether the installed
+                         copy matches the repository; list shadowing and retired
+                         copies. Changes nothing; exits 1 if anything is out of date
+      --clean-stale      Before installing, move aside (never delete) every copy
+                         that could shadow this repository's skills: foreign
+                         entries in the target roots, copies in the shared
+                         .agents/skills and legacy .opencode/skills folders, and
+                         retired skill names. Backups go under
+                         ${XDG_STATE_HOME:-~/.local/state}/semantic-web-reasoner-skill/backups/
       --uninstall        Remove this script's skills and symlinks, plus the
                          OpenCode tools, agent and command it installed if
                          unchanged; with --with-agents, also the generated
@@ -73,6 +91,8 @@ Examples:
   tools/setup.sh --uninstall --target all
   tools/setup.sh --uninstall --target claude --with-agents
   tools/setup.sh --dry-run --target claude
+  tools/setup.sh --status
+  tools/setup.sh --target all --link --clean-stale
 EOF
 }
 
@@ -149,6 +169,14 @@ parse_args() {
                 ;;
             --uninstall)
                 UNINSTALL=true
+                shift
+                ;;
+            --status|--verify)
+                STATUS=true
+                shift
+                ;;
+            --clean-stale)
+                CLEAN_STALE=true
                 shift
                 ;;
             --target)
@@ -248,6 +276,15 @@ validate_options() {
             ;;
     esac
 
+    if [[ "$STATUS" == true && ( "$UNINSTALL" == true || "$CLEAN_STALE" == true ) ]]; then
+        log_error "--status cannot be combined with --uninstall or --clean-stale"
+        exit 1
+    fi
+    if [[ "$UNINSTALL" == true && "$CLEAN_STALE" == true ]]; then
+        log_error "--clean-stale cannot be combined with --uninstall"
+        exit 1
+    fi
+
     if [[ -n "$OPENCODE_MODEL" ]]; then
         validate_model_value "--opencode-model" "$OPENCODE_MODEL" || exit 1
     fi
@@ -270,12 +307,20 @@ set_roots() {
         CLAUDE_SKILLS_ROOT="${PROJECT_DIR}/.claude/skills"
         CLAUDE_AGENTS_DIR="${PROJECT_DIR}/.claude/agents"
         CLAUDE_COMMANDS_DIR="${PROJECT_DIR}/.claude/commands"
+        SHADOW_ROOTS=("${PROJECT_DIR}/.agents/skills")
     else
         OPENCODE_SKILLS_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
         CLAUDE_SKILLS_ROOT="${HOME}/.claude/skills"
         CLAUDE_AGENTS_DIR="${HOME}/.claude/agents"
         CLAUDE_COMMANDS_DIR="${HOME}/.claude/commands"
+        # Other folders agents read skills from. ~/.agents/skills is shared by
+        # OpenCode and the `npx skills` CLI (which symlinks it into
+        # ~/.claude/skills); ~/.opencode/skills is where older versions of this
+        # repository installed.
+        SHADOW_ROOTS=("${HOME}/.agents/skills" "${HOME}/.opencode/skills")
+        SKILLS_CLI_LOCK="${HOME}/.agents/.skill-lock.json"
     fi
+    BACKUP_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/semantic-web-reasoner-skill/backups/$(date +%Y%m%dT%H%M%S)"
 }
 
 discover_skills() {
@@ -318,6 +363,16 @@ set_target_roots() {
     if has_target claude; then
         TARGET_ROOTS+=("$CLAUDE_SKILLS_ROOT")
     fi
+}
+
+# True if the path exists and was not moved aside earlier in this run (a dry
+# run only records the move).
+entry_present() {
+    local path="$1" moved
+    for moved in "${MOVED_ASIDE[@]}"; do
+        [[ "$path" == "$moved" ]] && return 1
+    done
+    [[ -e "$path" || -L "$path" ]]
 }
 
 is_our_symlink() {
@@ -507,7 +562,7 @@ install_skill_copy() {
     local dest="${root}/${skill}"
     local tmp built
 
-    if [[ -e "$dest" || -L "$dest" ]]; then
+    if entry_present "$dest"; then
         if is_our_install "$dest"; then
             if [[ "$DRY_RUN" == false && "$VERBOSE" == true ]]; then
                 log_info "Replacing existing installation: $dest"
@@ -555,7 +610,7 @@ install_skill_link() {
     local src="${PROJECT_ROOT}/skills/${skill}"
     local dest="${root}/${skill}"
 
-    if [[ -e "$dest" || -L "$dest" ]]; then
+    if entry_present "$dest"; then
         if is_our_install "$dest"; then
             :
         elif [[ "$FORCE" == true ]]; then
@@ -1047,6 +1102,166 @@ uninstall_opencode_extras() {
     rm -rf -- "$tmp"
 }
 
+is_retired_skill() {
+    local name="$1" retired
+    for retired in "${RETIRED_SKILLS[@]}"; do
+        [[ "$name" == "$retired" ]] && return 0
+    done
+    return 1
+}
+
+# Prints current, stale (with differing paths) or an error, comparing an
+# installed copy against a fresh build of the repository's bundle.
+compare_with_repo() {
+    local skill="$1" dest="$2" tmp out
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/swrs-status.XXXXXX")"
+    if ! build_bundle "${PROJECT_ROOT}/skills/${skill}" "${tmp}/${skill}" >/dev/null 2>&1; then
+        rm -rf -- "$tmp"
+        printf 'unbuildable'
+        return 0
+    fi
+    if out="$(diff -rq --exclude="$MARKER" --exclude='__pycache__' -- "${tmp}/${skill}" "$dest" 2>&1)"; then
+        printf 'current'
+    else
+        printf 'stale (%s difference(s))' "$(printf '%s\n' "$out" | grep -c .)"
+    fi
+    rm -rf -- "$tmp"
+}
+
+status_report() {
+    local skill root dest state link
+    log_info "Status of installed skills (repository is the source of truth)"
+    for skill in "${SELECTED_SKILLS[@]}"; do
+        for root in "${TARGET_ROOTS[@]}"; do
+            dest="${root}/${skill}"
+            if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+                state="MISSING"
+            elif is_our_symlink "$dest"; then
+                state="ok: linked to repository"
+            elif [[ -L "$dest" ]]; then
+                link="$(readlink -- "$dest")"
+                state="FOREIGN symlink -> ${link}; $(compare_with_repo "$skill" "$dest")"
+            elif [[ -f "$dest/$MARKER" ]]; then
+                state="$(compare_with_repo "$skill" "$dest")"
+                if [[ "$state" == current ]]; then
+                    state="ok: copy is current"
+                else
+                    state="STALE copy: ${state}"
+                fi
+            else
+                state="FOREIGN copy (not installed by this script); $(compare_with_repo "$skill" "$dest")"
+            fi
+            [[ "$state" == ok:* ]] || STATUS_PROBLEMS=$((STATUS_PROBLEMS + 1))
+            printf '  %-28s %-45s %s\n' "$skill" "$dest" "$state"
+        done
+    done
+
+    local name
+    for root in "${SHADOW_ROOTS[@]}" "${TARGET_ROOTS[@]}"; do
+        for name in "${SELECTED_SKILLS[@]}" "${RETIRED_SKILLS[@]}"; do
+            dest="${root}/${name}"
+            [[ -e "$dest" || -L "$dest" ]] || continue
+            if is_retired_skill "$name"; then
+                state="RETIRED name; agents still load it"
+            elif is_shadow_root "$root"; then
+                state="SHADOW copy; agents may load it instead of the target copy"
+            else
+                continue
+            fi
+            STATUS_PROBLEMS=$((STATUS_PROBLEMS + 1))
+            printf '  %-28s %-45s %s\n' "$name" "$dest" "$state"
+        done
+    done
+
+    if (( STATUS_PROBLEMS > 0 )); then
+        log_warn "${STATUS_PROBLEMS} problem(s). Fix with: tools/setup.sh --target ${TARGET} --clean-stale [--link]"
+        return 1
+    fi
+    log_info "All installed copies match the repository."
+}
+
+is_shadow_root() {
+    local root="$1" shadow
+    for shadow in "${SHADOW_ROOTS[@]}"; do
+        [[ "$root" == "$shadow" ]] && return 0
+    done
+    return 1
+}
+
+# Moves an entry (directory or symlink) into the backup tree, mirroring its path.
+backup_entry() {
+    local path="$1" dest
+    dest="${BACKUP_DIR}${path}"
+    MOVED_ASIDE+=("$path")
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dry "Would move aside: $path -> $dest"
+        return 0
+    fi
+    mkdir -p -- "$(dirname -- "$dest")"
+    chmod 700 -- "${BACKUP_DIR}" 2>/dev/null || true
+    mv -- "$path" "$dest"
+    log_info "Moved aside: $path -> $dest"
+}
+
+# Drops entries for the given names from the `npx skills` lock file, after
+# backing it up, so that CLI no longer tracks copies this script moved aside.
+prune_skills_cli_lock() {
+    local -a names=("$@")
+    [[ ${#names[@]} -gt 0 && -n "$SKILLS_CLI_LOCK" && -f "$SKILLS_CLI_LOCK" ]] || return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_warn "python3 not found; remove these entries from $SKILLS_CLI_LOCK by hand: ${names[*]}"
+        return 0
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dry "Would remove from $SKILLS_CLI_LOCK (after backup): ${names[*]}"
+        return 0
+    fi
+    mkdir -p -- "$(dirname -- "${BACKUP_DIR}${SKILLS_CLI_LOCK}")"
+    cp -p -- "$SKILLS_CLI_LOCK" "${BACKUP_DIR}${SKILLS_CLI_LOCK}"
+    python3 -I - "$SKILLS_CLI_LOCK" "${names[@]}" <<'PY'
+import json, os, sys, tempfile
+path, names = sys.argv[1], sys.argv[2:]
+with open(path) as f:
+    data = json.load(f)
+skills = data.get("skills", {})
+removed = [n for n in names if skills.pop(n, None) is not None]
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.chmod(tmp, os.stat(path).st_mode & 0o777)
+os.replace(tmp, path)
+print("[INFO] Removed from skills CLI lock: " + (", ".join(removed) or "nothing"))
+PY
+}
+
+clean_stale() {
+    local root name dest
+    local -a lock_names=()
+    for root in "${TARGET_ROOTS[@]}"; do
+        for name in "${SELECTED_SKILLS[@]}" "${RETIRED_SKILLS[@]}"; do
+            dest="${root}/${name}"
+            [[ -e "$dest" || -L "$dest" ]] || continue
+            if is_retired_skill "$name" || ! is_our_install "$dest"; then
+                backup_entry "$dest"
+            fi
+        done
+    done
+    for root in "${SHADOW_ROOTS[@]}"; do
+        for name in "${SELECTED_SKILLS[@]}" "${RETIRED_SKILLS[@]}"; do
+            dest="${root}/${name}"
+            [[ -e "$dest" || -L "$dest" ]] || continue
+            backup_entry "$dest"
+            if [[ "$root" == "$(dirname -- "$SKILLS_CLI_LOCK")/skills" ]]; then
+                lock_names+=("$name")
+            fi
+        done
+    done
+    if [[ ${#lock_names[@]} -gt 0 ]]; then
+        prune_skills_cli_lock "${lock_names[@]}"
+    fi
+}
+
 check_prerequisites() {
     if [[ "$UNINSTALL" == false ]] && ! command -v uv >/dev/null 2>&1; then
         log_warn "uv was not found on PATH. The bundled helper scripts declare their dependencies inline (PEP 723) and are meant to be run with 'uv run'. Install uv (https://docs.astral.sh/uv/), or install rdflib and fuxi yourself and run the scripts with python3."
@@ -1077,7 +1292,16 @@ main() {
         log_info "Running in dry-run mode (no changes will be made)"
     fi
 
+    if [[ "$STATUS" == true ]]; then
+        status_report
+        exit $?
+    fi
+
     check_prerequisites
+
+    if [[ "$CLEAN_STALE" == true ]]; then
+        clean_stale
+    fi
 
     local skill root
     for skill in "${SELECTED_SKILLS[@]}"; do
