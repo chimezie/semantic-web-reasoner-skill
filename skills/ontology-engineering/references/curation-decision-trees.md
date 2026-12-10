@@ -34,20 +34,39 @@ Leave `--output` out when you only need the verdict. Do not use `--output /dev/n
 If this command exits with code 1, it will name the inferred pairs (e.g., `SupportVisit == AideVisit`). In these cases, merge the duplicates or tighten the definitions.
 
 ### 2. Inferred-Closure Diffs (Impact Analysis)
-Before admitting a change, See exactly what that change entails. By comparing the inferred closures of the ontology before and after the change, you can isolate the logical impact.
+Before admitting a change, see exactly what that change entails. By comparing the inferred class hierarchies of the ontology before and after the change, you can isolate the logical impact.
 
 ```bash
 for f in before after; do
   robot reason --reasoner hermit --input $f.owl \
     --axiom-generators "SubClass EquivalentClass" \
-    --include-indirect true --exclude-tautologies structural \
+    --exclude-tautologies structural \
     --create-new-ontology true --output $f-closure.owl
+  robot query --input $f-closure.owl --query ancestors.rq $f-ancestors.tsv
+  sort -o $f-ancestors.tsv $f-ancestors.tsv
 done
 robot diff --left before-closure.owl --right after-closure.owl \
   --format markdown --output closure-diff.md
+diff before-ancestors.tsv after-ancestors.tsv > ancestors-diff.txt
 ```
 
-Review every added or removed subsumption and equivalence. A change that is truly "wording only" must result in an empty diff of both the closures and the asserted logical axioms.
+`ancestors.rq` lists every named superclass, direct or indirect:
+
+```sparql
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT DISTINCT ?class ?ancestor WHERE {
+  ?class rdfs:subClassOf+ ?ancestor .
+  FILTER (isIRI(?class) && isIRI(?ancestor) && ?ancestor != owl:Thing)
+}
+```
+
+The reasoned output holds **direct** inferred superclasses only. `--include-indirect true` did not change that in ROBOT 1.9.8, so the recipe does not rely on it. Read the two diffs differently:
+
+- **`closure-diff.md`** compares direct parents. It detects every change, because two hierarchies with the same direct links have the same full closure. But a "Removed" line is not a lost entailment.
+- **`ancestors-diff.txt`** compares the full closure. A line there is a real gained (`>`) or lost (`<`) subsumption. Explain each one with Recipe 3, and report lost subsumptions first.
+
+Review every line of `ancestors-diff.txt`, and every added or removed equivalence in `closure-diff.md`. A change that is truly "wording only" must give an empty diff of both the closures and the asserted logical axioms.
 
 Compare disjointness on the asserted ontologies, and report it as asserted:
 
@@ -55,7 +74,7 @@ Compare disjointness on the asserted ontologies, and report it as asserted:
 robot diff --left before.owl --right after.owl --format markdown --output asserted-diff.md
 ```
 
-Add `DisjointClasses` to `--axiom-generators` only if you need *inferred* disjointness, and only on a small module. With `--include-indirect true` it can be slower by orders of magnitude: on one module that imports BFO 2020, the run took under a minute without it and was stopped unfinished after more than 15 minutes with it. Such a diff also contains trivial `Nothing DisjointWith X` lines.
+Add `DisjointClasses` to `--axiom-generators` only if you need *inferred* disjointness, and only on a small module. It can be slower by orders of magnitude: on one module that imports BFO 2020, the run took under a minute without it and was stopped unfinished after more than 15 minutes with it. Such a diff also contains trivial `Nothing DisjointWith X` lines.
 
 ### 3. Justifications
 A justification is the minimal set of axioms required to entail a specific conclusion. ROBOT can explain any entailment, including those beyond unsatisfiability.
@@ -121,7 +140,7 @@ May overlap with <http://example.org/t#B>: one person can be both.
 The query suppresses only the pair that such a note names. Other notes, such as open questions or provenance, suppress nothing.
 
 ### 5. Detecting Disjointness Side Effects
-A disjointness axiom can unintentionally make a defined class unsatisfiable if the domain allows an entity to hold both roles (e.g., a staff nurse who is both a nurse and an employee). The reasoner can automatically detect these conflicts.
+A disjointness axiom can unintentionally make a defined class unsatisfiable if the domain allows an entity to hold both roles. The reasoner can automatically detect these conflicts.
 
 ```bash
 robot reason --reasoner hermit --input integrated.owl \

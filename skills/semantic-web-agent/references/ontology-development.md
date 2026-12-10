@@ -82,6 +82,26 @@ with GraphContext(g, {"ex": ex, "obo": OBO}):
     # Annotate the person class with the definition annotation, using the handle
     person.set_annotation(definition_annotation, "A human being.")
 ```
+
+### **Plain rdflib (Manual)**
+Declare each annotation property before using it, for example the IAO definition, curation status and alternative term:
+
+```python
+for ann_prop, ann_label in [
+    (OBO.IAO_0000115, "definition"),
+    (OBO.IAO_0000114, "has curation status"),
+    (OBO.IAO_0000118, "alternative term"),
+]:
+    g.add((ann_prop, RDF.type, OWL.AnnotationProperty))
+    g.add((ann_prop, RDFS.label, Literal(ann_label)))
+```
+
+### **Interactive Linting**
+If an existing ontology is missing labels or CNL templates, OWL_DSL's interactive linter prompts for the missing values and shows a unified diff before accepting changes. It honours both embedded `OWL_DSL_*` annotations and the YAML configuration. It needs a person at the terminal, so do not run it from an unattended agent (see `owl_dsl.review --help` for its required options):
+
+```bash
+owl_dsl.review --action lint_ontology ...
+```
 ---
 
 ## 3. Lifecycle: Merging and Imports
