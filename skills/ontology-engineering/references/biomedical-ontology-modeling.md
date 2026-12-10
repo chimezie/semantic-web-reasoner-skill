@@ -32,3 +32,5 @@ Use it especially if the reasoning involves any of the biomedical ontologies abo
 
 Formulate a specific, self-contained question for the subagent (it does not have access to your current context), so include any relevant snippet or code inline in the delegated task description. 
 
+Treat the subagent's answer as advice, not evidence. Check first what the source ontologies being reused already say (their axioms and textual definitions, then their authors' documentation). Delegate when those sources are silent or unclear, and when their answer conflicts with the subagent's, let the source decide and report the conflict to the owner. Ask the subagent about things that exist in patients and in care, not about terminology entries or codes. See [LLM-assisted curation](llm-assisted-curation.md) for the full order of evidence.
+

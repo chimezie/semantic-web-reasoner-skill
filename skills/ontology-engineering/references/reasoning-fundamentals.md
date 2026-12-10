@@ -22,6 +22,10 @@ When using a reasoner (e.g., ELK), the engine applies these rules to derive new 
 
 Stay tractable: reflexive roles and range restrictions need a syntactic restriction. Symmetric/inverse roles make subsumption ExpTime-complete; unrestricted range with role inclusions is PSpace-hard to undecidable.
 
+**These rules cover OWL 2 EL only.** BFO 2020 and most ontologies aligned to it use constructs outside EL, such as inverse properties, universal restrictions and disjunction. A clean ELK run on such an ontology proves nothing about the constructs ELK ignores. Use HermiT (with JFact as a cross-check) unless `robot validate-profile --profile EL` accepts the module. Two traps outside EL:
+- **Vacuous universals.** `A SubClassOf r only B` holds for an A with no r at all. Pair it with `r some B` when at least one is intended.
+- **Equivalent properties merge their constraints.** `EquivalentObjectProperties(r, s)` gives r every domain and range of s, and s every domain and range of r.
+
 ---
 
 ## 2. Interpreting Reasoning Results
@@ -60,6 +64,7 @@ given axioms.
 (Inference rules here if applied)
 
 ## Output Format Requirements
+Your response MUST follow this exact format:
 
 AXIOMS_USED: {list of axiom identifiers}
 
@@ -72,5 +77,50 @@ DERIVE:
 STEP[n]: [premise_list] ⊢ [conclusion]
 EXPLANATION: [a simple explanation of the derivation]
 ...
+
+(An example here if applied)
+
+## Task
+Given the following axioms:
+(0) Axiom 0
+(1) Axiom 1. . .
+
+**Target Conclusion**: {conclusion}
+
+**Instructions:**
+(1) Identify and list only the axioms that are essential for deriving the conclusion.
+(2) Simplify each selected axiom by extracting only the logically relevant components.
+(3) Present your response using the required DSL format, with clearly defined AXIOMS_USED, SIMPLIFY, and DERIVE sections.
+(4) In the DERIVE section, break the reasoning into meaningful steps. Each STEP should capture a key intermediate result that contributes to the overall derivation, while maintaining logical clarity and completeness.
 ```
 (Source: Yang, Hui, Jiaoyan Chen, and Uli Sattler. "Large Language Model for OWL Proofs." arXiv preprint arXiv:2601.12444 (2026).)
+
+Treat a derivation produced with this prompt as an *explanation*, not a justification. Check that its AXIOMS_USED match a justification computed by a reasoner (`robot explain`, below) before relying on it.
+
+---
+
+## 4. Counter-Concepts and Justifications
+
+### Subsumption is unsatisfiability of a counter-concept
+O ⊨ C ⊑ D if and only if C ⊓ ¬D is unsatisfiable in O. Every axiom shape therefore has a *counter-concept*: a class expression that must be empty if the axiom holds. A real case of the counter-concept refutes the axiom.
+
+| Axiom | Counter-concept | Is a counterexample informative? |
+| :--- | :--- | :--- |
+| `DisjointClasses(C, D)` | C ⊓ D | Yes: one thing that is both a C and a D |
+| `A EquivalentTo B and (R some E)` (sufficient half) | B ⊓ ∃R.E ⊓ ¬A | Yes: a case the definition captures but should not |
+| `A SubClassOf B` | A ⊓ ¬B | Yes |
+| `A SubClassOf R some C` | A ⊓ ∀R.¬C | Rarely. Under the open-world assumption, an A with no recorded R already satisfies it, so counterexamples are vacuous |
+
+To test a counter-concept, declare it as a class (for example with `robot template`, an `EC %` column holding `'label a' and 'label b'`) and reason. If the class is unsatisfiable, the axiom is already entailed.
+
+### Justifications explain any entailment
+A justification is a minimal set of axioms that entails a conclusion. It applies to every entailment (a subsumption, an equivalence, an inconsistency), not only to unsatisfiable classes:
+
+```bash
+robot explain --input o.owl --reasoner hermit --prefix "t: http://example.org/t#" \
+  -M entailment --axiom "t:A SubClassOf t:B" --explanation why.md
+robot explain --input o.owl --reasoner hermit -M unsatisfiability --unsatisfiable all --explanation unsat.md
+robot explain --input o.owl --reasoner hermit -M inconsistency --explanation why.md
+```
+
+In `--axiom`, write CURIEs with `--prefix`; a full `<IRI>` fails to parse. The output is Manchester syntax with labels, which you can show beside the CNL for each named class. [Curation decision trees](curation-decision-trees.md) uses these for disjointness side effects and for what-if checks.
